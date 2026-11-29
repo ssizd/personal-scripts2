@@ -43,6 +43,7 @@ class PatreonNotifier:
         # Notified IDs file
         self.notified_file = Path('patreon_notified_ids.json')
         self.recent_posts = {}
+        self.uncertain_deliveries = {}
         self.notified_ids = self.load_notified_ids()
 
     def load_notified_ids(self):
@@ -56,6 +57,7 @@ class PatreonNotifier:
                     self.is_first_run = True
                 self.tier4_seeded = data.get('tier4_seeded', False)
                 self.recent_posts = data.get('recent_posts', {})
+                self.uncertain_deliveries = data.get('uncertain_deliveries', {})
                 return set(data.get('patreon', []))
         self.is_first_run = True
         return set()
@@ -66,7 +68,8 @@ class PatreonNotifier:
             json.dump({
                 'patreon': sorted(self.notified_ids, key=int),
                 'tier4_seeded': self.tier4_seeded,
-                'recent_posts': self.recent_posts
+                'recent_posts': self.recent_posts,
+                'uncertain_deliveries': self.uncertain_deliveries
             }, f, ensure_ascii=False, indent=2)
 
     def post_fingerprint(self, post):
@@ -102,15 +105,29 @@ class PatreonNotifier:
         }
 
     def send_discord_notification(self, content, webhook_url):
-        """Send notification to Discord via webhook"""
+        """Send once; quarantine ambiguous responses instead of posting again."""
+        post_id = content.rstrip('/').rsplit('-', 1)[-1].rsplit('/', 1)[-1]
         try:
             response = requests.post(
                 webhook_url,
                 json={'content': content},
-                timeout=10
+                params={'wait': 'true'},
+                timeout=(10, 45)
             )
             response.raise_for_status()
             return True
+        except requests.exceptions.ConnectTimeout:
+            print(f"❌ Discord connection timed out before sending post {post_id}; will retry next run")
+            return False
+        except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
+            # Discord may already have created the message. Never retry blindly.
+            self.uncertain_deliveries[post_id] = {
+                'attempted_at': datetime.now(timezone.utc).isoformat(),
+                'reason': 'response_not_received'
+            }
+            self.save_notified_ids()
+            print(f"⚠️ Discord delivery unconfirmed for post {post_id}; automatic resend blocked for manual review")
+            return False
         except Exception as e:
             print(f"❌ Discord notification failed: {e}")
             return False
@@ -170,6 +187,9 @@ class PatreonNotifier:
             for post in posts:
                 post_id = post['id']
                 if post_id not in self.notified_ids:
+                    if post_id in self.uncertain_deliveries:
+                        print(f"⚠️ Skipping unconfirmed Discord delivery for post {post_id}; manual review required")
+                        continue
                     if self.is_recent_duplicate(post, now):
                         print(f"⏭️ Skipping recent duplicate with new ID: {post.get('attributes', {}).get('title', 'Untitled')}")
                         self.notified_ids.add(post_id)
