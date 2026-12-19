@@ -197,6 +197,7 @@ class PatreonNotifier:
                         continue
 
                     # Skip scheduled posts (KST 19:30-21:00)
+                    pub_kst = None
                     published_at = post.get('attributes', {}).get('published_at', '')
                     if published_at:
                         pub_time = datetime.fromisoformat(published_at.replace('Z', '+00:00'))
@@ -220,6 +221,12 @@ class PatreonNotifier:
                         vault_posts.append(post)
                     # Check for Gourmet tier (T3+), excluding posts also visible to Big Eater (T2)
                     elif is_gourmet and not is_tier2:
+                        # Exclude T3 weekend noon posts permanently, even if fetched later.
+                        if pub_kst is not None and pub_kst.weekday() in (5, 6) and pub_kst.hour == 12:
+                            print(f"⏭️ Skipping T3 weekend noon post: {title}")
+                            self.notified_ids.add(post_id)
+                            state_changed = True
+                            continue
                         gourmet_posts.append(post)
                     # Check for Tier4, excluding posts also visible to Gourmet (T3)
                     elif self.tier4_tier_id and int(self.tier4_tier_id) in tiers and not is_gourmet:
