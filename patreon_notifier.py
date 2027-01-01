@@ -44,6 +44,7 @@ class PatreonNotifier:
         self.notified_file = Path('patreon_notified_ids.json')
         self.recent_posts = {}
         self.uncertain_deliveries = {}
+        self.public_campaigns_seeded = []
         self.notified_ids = self.load_notified_ids()
 
     def load_notified_ids(self):
@@ -58,6 +59,7 @@ class PatreonNotifier:
                 self.tier4_seeded = data.get('tier4_seeded', False)
                 self.recent_posts = data.get('recent_posts', {})
                 self.uncertain_deliveries = data.get('uncertain_deliveries', {})
+                self.public_campaigns_seeded = data.get('public_campaigns_seeded', [])
                 return set(data.get('patreon', []))
         self.is_first_run = True
         return set()
@@ -69,7 +71,8 @@ class PatreonNotifier:
                 'patreon': sorted(self.notified_ids, key=int),
                 'tier4_seeded': self.tier4_seeded,
                 'recent_posts': self.recent_posts,
-                'uncertain_deliveries': self.uncertain_deliveries
+                'uncertain_deliveries': self.uncertain_deliveries,
+                'public_campaigns_seeded': self.public_campaigns_seeded
             }, f, ensure_ascii=False, indent=2)
 
     def post_fingerprint(self, post):
@@ -333,6 +336,57 @@ class PatreonNotifier:
         except Exception as e:
             print(f"❌ Patreon check error: {e}")
 
+    def check_extra_public_posts(self):
+        """Check anonymous public posts independently of the authenticated campaign."""
+        if not self.webhook_public:
+            return
+        campaign_id = '15566622'  # PetiteOkaze
+        try:
+            response = requests.get(
+                'https://www.patreon.com/api/posts',
+                params={
+                    'filter[campaign_id]': campaign_id,
+                    'sort': '-published_at',
+                    'page[count]': 100,
+                    'fields[post]': 'title,url,published_at,current_user_can_view,min_cents_pledged_to_view'
+                },
+                timeout=(10, 45)
+            )
+            response.raise_for_status()
+            posts = response.json()['data']
+            seed = campaign_id not in self.public_campaigns_seeded
+            public_posts = [post for post in posts
+                            if post.get('attributes', {}).get('current_user_can_view') is True
+                            and post.get('attributes', {}).get('min_cents_pledged_to_view') == 0
+                            and post.get('attributes', {}).get('published_at')]
+            latest_id = str(public_posts[0]['id']) if public_posts else None
+            for post in reversed(posts):
+                post_id = str(post['id'])
+                attributes = post.get('attributes', {})
+                # This request has no credentials: viewable, zero-cost posts are public.
+                if (attributes.get('current_user_can_view') is not True
+                        or attributes.get('min_cents_pledged_to_view') != 0
+                        or not attributes.get('published_at')):
+                    continue
+                if post_id in self.notified_ids or post_id in self.uncertain_deliveries:
+                    continue
+                if seed and post_id != latest_id:
+                    self.notified_ids.add(post_id)
+                    continue
+                post_url = attributes.get('url', '')
+                if not post_url.startswith('https://www.patreon.com/'):
+                    continue
+                if self.send_discord_notification(post_url, self.webhook_public):
+                    self.notified_ids.add(post_id)
+                    self.save_notified_ids()
+                    print(f"✅ Notified (PetiteOkaze Public): {attributes.get('title', '')} [{post_id}]")
+            if seed:
+                self.public_campaigns_seeded.append(campaign_id)
+                print('📝 Seeded PetiteOkaze history; only latest public post eligible for first notification')
+            self.save_notified_ids()
+        except Exception as exc:
+            print(f"❌ PetiteOkaze public check failed: {type(exc).__name__}")
+
     def run(self):
         """Main execution function"""
         print("\n" + "="*60)
@@ -341,6 +395,7 @@ class PatreonNotifier:
         print("="*60 + "\n")
 
         self.check_new_posts()
+        self.check_extra_public_posts()
 
         print("\n" + "="*60)
         print("✅ Check complete")
